@@ -34,6 +34,27 @@ class MainActivity : ComponentActivity() {
     private val recording = mutableStateOf(false)
     private val mode = mutableStateOf("Offline")
     private val language = mutableStateOf("ms-MY")
+    private val meetingTitle = mutableStateOf("Minutes of Meeting")
+    private val attendees = mutableStateOf("")
+    private val agenda = mutableStateOf("")
+    private val momDraft = mutableStateOf("")
+
+    private val docxLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    ) { uri ->
+        if (uri != null) try {
+            contentResolver.openOutputStream(uri)?.use { MoMExporter.writeDocx(it, meetingTitle.value, momDraft.value) }
+            status.value = "Word document exported."
+        } catch (e: Exception) { status.value = "Word export failed: ${e.localizedMessage}" }
+    }
+    private val pdfLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        if (uri != null) try {
+            contentResolver.openOutputStream(uri)?.use { MoMExporter.writePdf(it, meetingTitle.value, momDraft.value) }
+            status.value = "PDF document exported."
+        } catch (e: Exception) { status.value = "PDF export failed: ${e.localizedMessage}" }
+    }
 
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startMeeting() else status.value = "Microphone permission is required."
@@ -80,7 +101,10 @@ class MainActivity : ComponentActivity() {
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
-            override fun onError(error: Int) { status.value = "Audio saved. Transcription paused (code $error)." }
+            override fun onError(error: Int) {
+                status.value = "Audio is still recording. Speech recognition paused (code $error)."
+                if (recording.value) android.os.Handler(mainLooper).postDelayed({ if (recording.value) listenAgain() }, 900)
+            }
             override fun onResults(results: Bundle?) {
                 val lines = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                 if (lines.isNotEmpty()) transcript.value = (transcript.value + " " + lines.first()).trim()
@@ -88,7 +112,7 @@ class MainActivity : ComponentActivity() {
             }
             override fun onPartialResults(partialResults: Bundle?) {
                 val lines = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                if (lines.isNotEmpty()) status.value = "Live: ${lines.first()}"
+                if (lines.isNotEmpty()) status.value = "Live recognition: ${lines.first()}"
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
@@ -102,7 +126,9 @@ class MainActivity : ComponentActivity() {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, mode.value == "Offline")
         }
-        try { speech?.startListening(intent) } catch (_: Exception) { status.value = "Recording continues; speech service unavailable." }
+        try { speech?.startListening(intent) } catch (_: Exception) {
+            status.value = "Recording continues; speech service unavailable."
+        }
     }
 
     private fun stopMeeting() {
@@ -115,12 +141,43 @@ class MainActivity : ComponentActivity() {
         status.value = "Saved audio: ${audioFile?.name ?: "unknown"}"
     }
 
+    private fun generateMoM() {
+        val date = SimpleDateFormat("dd MMMM yyyy, HH:mm", Locale.getDefault()).format(Date())
+        val raw = transcript.value.trim()
+        val sentences = raw.split(Regex("(?<=[.!?])\\s+|\\n+")).map { it.trim() }.filter { it.isNotBlank() }
+        val decisionWords = listOf("decided", "decision", "agreed", "diputuskan", "bersetuju", "keputusan")
+        val actionWords = listOf("action", "will ", "shall ", "perlu", "akan ", "tindakan", "follow up")
+        val decisions = sentences.filter { s -> decisionWords.any { s.contains(it, true) } }
+        val actions = sentences.filter { s -> actionWords.any { s.contains(it, true) } }
+        momDraft.value = buildString {
+            appendLine("Date: $date")
+            appendLine("Attendees: ${attendees.value.ifBlank { "To be completed" }}")
+            appendLine("Agenda: ${agenda.value.ifBlank { "To be completed" }}")
+            appendLine()
+            appendLine("1. DISCUSSION")
+            appendLine(if (sentences.isEmpty()) "Transcript is empty. Add meeting notes manually." else sentences.joinToString("\\n") { "• $it" })
+            appendLine()
+            appendLine("2. DECISIONS")
+            appendLine(if (decisions.isEmpty()) "To be confirmed by meeting owner." else decisions.joinToString("\\n") { "• $it" })
+            appendLine()
+            appendLine("3. ACTION ITEMS")
+            appendLine(if (actions.isEmpty()) "No action items detected. Please review and add owners/due dates." else actions.joinToString("\\n") { "• $it — Owner: ______ — Due: ______" })
+            appendLine()
+            appendLine("4. NEXT MEETING")
+            appendLine("Date / time: ____________________")
+        }
+        status.value = "MoM draft generated. Review and edit before sharing."
+    }
+
     @Composable
     private fun MoMScreen() {
         MaterialTheme {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Text("AI MoM Recorder", style = MaterialTheme.typography.headlineMedium)
-                Text("Record first. Keep the original audio safely on this device.")
+                Text("Record meetings, review the transcript and prepare editable minutes.")
                 Text("Transcription mode", style = MaterialTheme.typography.titleMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = mode.value == "Offline", onClick = { mode.value = "Offline" }, label = { Text("Offline") })
@@ -135,11 +192,34 @@ class MainActivity : ComponentActivity() {
                     if (recording.value) stopMeeting()
                     else if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startMeeting()
                     else permissionRequest.launch(Manifest.permission.RECORD_AUDIO)
-                }, modifier = Modifier.fillMaxWidth()) { Text(if (recording.value) "Stop meeting" else "Start recording") }
+                }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (recording.value) "Stop meeting" else "Start recording")
+                }
                 Text(status.value, style = MaterialTheme.typography.bodyMedium)
                 Text("Transcript", style = MaterialTheme.typography.titleLarge)
-                OutlinedTextField(value = transcript.value, onValueChange = { transcript.value = it }, modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp), placeholder = { Text("Recognized speech will appear here. You can edit it.") })
-                Text("Meeting audio is stored locally in the app's private files. Android speech services and downloaded language packs determine whether offline recognition is available.")
+                OutlinedTextField(
+                    value = transcript.value, onValueChange = { transcript.value = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp),
+                    placeholder = { Text("Recognized speech appears here. You can edit it.") }
+                )
+                Divider()
+                Text("Meeting details", style = MaterialTheme.typography.titleLarge)
+                OutlinedTextField(value = meetingTitle.value, onValueChange = { meetingTitle.value = it }, label = { Text("Meeting title") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = attendees.value, onValueChange = { attendees.value = it }, label = { Text("Attendees") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = agenda.value, onValueChange = { agenda.value = it }, label = { Text("Agenda") }, modifier = Modifier.fillMaxWidth())
+                Button(onClick = { generateMoM() }, modifier = Modifier.fillMaxWidth()) { Text("Generate MoM draft") }
+                if (momDraft.value.isNotBlank()) {
+                    Text("Minutes of Meeting — editable draft", style = MaterialTheme.typography.titleLarge)
+                    OutlinedTextField(value = momDraft.value, onValueChange = { momDraft.value = it }, modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { docxLauncher.launch("Meeting_Minutes.docx") }, modifier = Modifier.weight(1f)) { Text("Export Word") }
+                        OutlinedButton(onClick = { pdfLauncher.launch("Meeting_Minutes.pdf") }, modifier = Modifier.weight(1f)) { Text("Export PDF") }
+                    }
+                }
+                Text(
+                    "Audio is saved locally. Offline recognition depends on Android's speech provider and installed language packs. Generated minutes are a draft: verify decisions, owners and due dates.",
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         }
     }
