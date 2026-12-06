@@ -1,4 +1,4 @@
-name: Android APK v1.1
+name: Android APK v1.2
 on:
   workflow_dispatch:
   push:
