@@ -24,6 +24,13 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import org.json.JSONArray
+import org.json.JSONObject
+
+private data class MeetingRecord(
+    val id: String, val title: String, val date: String, val attendees: String,
+    val agenda: String, val transcript: String, val minutes: String, val audioPath: String
+)
 
 class MainActivity : ComponentActivity() {
     private var recorder: MediaRecorder? = null
@@ -38,6 +45,8 @@ class MainActivity : ComponentActivity() {
     private val attendees = mutableStateOf("")
     private val agenda = mutableStateOf("")
     private val momDraft = mutableStateOf("")
+    private val history = mutableStateListOf<MeetingRecord>()
+    private var currentMeetingId = ""
 
     private val docxLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
@@ -62,12 +71,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        history.addAll(readMeetingHistory())
         setContent { MoMScreen() }
     }
 
     private fun startMeeting() {
         try {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            currentMeetingId = stamp
             audioFile = File(getExternalFilesDir(null), "Meeting_$stamp.m4a")
             recorder = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
             recorder?.apply {
@@ -138,7 +149,62 @@ class MainActivity : ComponentActivity() {
         try { recorder?.stop() } catch (_: Exception) {}
         recorder?.release()
         recorder = null
-        status.value = "Saved audio: ${audioFile?.name ?: "unknown"}"
+        saveCurrentMeeting()
+        status.value = "Recording and meeting saved: ${audioFile?.name ?: "unknown"}"
+    }
+
+
+    private fun readMeetingHistory(): List<MeetingRecord> {
+        return try {
+            val raw = getSharedPreferences("mom_history", MODE_PRIVATE).getString("records", "[]") ?: "[]"
+            val array = JSONArray(raw)
+            (0 until array.length()).map { i ->
+                val o = array.getJSONObject(i)
+                MeetingRecord(o.optString("id"), o.optString("title"), o.optString("date"),
+                    o.optString("attendees"), o.optString("agenda"), o.optString("transcript"),
+                    o.optString("minutes"), o.optString("audioPath"))
+            }.sortedByDescending { it.id }
+        } catch (_: Exception) { emptyList() }
+    }
+
+    private fun persistMeetingHistory() {
+        val array = JSONArray()
+        history.forEach { r ->
+            array.put(JSONObject().apply {
+                put("id", r.id); put("title", r.title); put("date", r.date)
+                put("attendees", r.attendees); put("agenda", r.agenda)
+                put("transcript", r.transcript); put("minutes", r.minutes)
+                put("audioPath", r.audioPath)
+            })
+        }
+        getSharedPreferences("mom_history", MODE_PRIVATE).edit().putString("records", array.toString()).apply()
+    }
+
+    private fun saveCurrentMeeting() {
+        if (currentMeetingId.isBlank()) currentMeetingId = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val date = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date())
+        val record = MeetingRecord(currentMeetingId, meetingTitle.value.ifBlank { "Minutes of Meeting" },
+            date, attendees.value, agenda.value, transcript.value, momDraft.value, audioFile?.absolutePath ?: "")
+        val index = history.indexOfFirst { it.id == record.id }
+        if (index >= 0) history[index] = record else history.add(0, record)
+        persistMeetingHistory()
+    }
+
+    private fun openMeeting(record: MeetingRecord) {
+        currentMeetingId = record.id
+        meetingTitle.value = record.title
+        attendees.value = record.attendees
+        agenda.value = record.agenda
+        transcript.value = record.transcript
+        momDraft.value = record.minutes
+        audioFile = if (record.audioPath.isNotBlank()) File(record.audioPath) else null
+        status.value = if (audioFile?.exists() == true) "Loaded meeting. Original audio is available on this device." else "Loaded meeting. Original audio file is unavailable."
+    }
+
+    private fun deleteMeeting(record: MeetingRecord) {
+        history.removeAll { it.id == record.id }
+        persistMeetingHistory()
+        status.value = "Meeting removed from history."
     }
 
     private fun generateMoM() {
@@ -167,6 +233,7 @@ class MainActivity : ComponentActivity() {
             appendLine("Date / time: ____________________")
         }
         status.value = "MoM draft generated. Review and edit before sharing."
+        saveCurrentMeeting()
     }
 
     @Composable
@@ -208,12 +275,32 @@ class MainActivity : ComponentActivity() {
                 OutlinedTextField(value = attendees.value, onValueChange = { attendees.value = it }, label = { Text("Attendees") }, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = agenda.value, onValueChange = { agenda.value = it }, label = { Text("Agenda") }, modifier = Modifier.fillMaxWidth())
                 Button(onClick = { generateMoM() }, modifier = Modifier.fillMaxWidth()) { Text("Generate MoM draft") }
+                OutlinedButton(onClick = { saveCurrentMeeting() }, modifier = Modifier.fillMaxWidth()) { Text("Save meeting") }
                 if (momDraft.value.isNotBlank()) {
                     Text("Minutes of Meeting — editable draft", style = MaterialTheme.typography.titleLarge)
                     OutlinedTextField(value = momDraft.value, onValueChange = { momDraft.value = it }, modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { docxLauncher.launch("Meeting_Minutes.docx") }, modifier = Modifier.weight(1f)) { Text("Export Word") }
                         OutlinedButton(onClick = { pdfLauncher.launch("Meeting_Minutes.pdf") }, modifier = Modifier.weight(1f)) { Text("Export PDF") }
+                    }
+                }
+                Divider()
+                Text("Meeting history", style = MaterialTheme.typography.titleLarge)
+                if (history.isEmpty()) {
+                    Text("No saved meetings yet.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    history.forEach { item ->
+                        Card(modifier = Modifier.fillMaxWidth(), onClick = { openMeeting(item) }) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(item.title, style = MaterialTheme.typography.titleMedium)
+                                Text(item.date, style = MaterialTheme.typography.bodySmall)
+                                Text("Transcript: ${if (item.transcript.isBlank()) "Empty" else "${item.transcript.length} characters"} · Audio: ${if (item.audioPath.isNotBlank() && File(item.audioPath).exists()) "Available" else "Unavailable"}", style = MaterialTheme.typography.bodySmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { openMeeting(item) }) { Text("Open") }
+                                    TextButton(onClick = { deleteMeeting(item) }) { Text("Delete") }
+                                }
+                            }
+                        }
                     }
                 }
                 Text(
