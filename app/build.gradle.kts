@@ -10,10 +10,18 @@ android {
         applicationId = "com.nexora.momrecorder"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.0"
+        versionCode = 5
+        versionName = "1.2.1"
     }
     buildFeatures { compose = true }
+    buildTypes {
+        release {
+            // Release variant is signed with the CI debug certificate for sideload testing.
+            // Keep minification off to avoid changing runtime behaviour during install diagnosis.
+            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = false
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
